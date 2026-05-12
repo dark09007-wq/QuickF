@@ -1,0 +1,879 @@
+import { Hono } from "npm:hono";
+import { cors } from "npm:hono/cors";
+import { logger } from "npm:hono/logger";
+import { createClient } from "jsr:@supabase/supabase-js@2.49.8";
+import * as kv from "./kv_store.tsx";
+import { seedFreelancers } from "./seed.tsx";
+
+const app = new Hono();
+
+// Create Supabase client helper
+const getSupabaseClient = () => createClient(
+  Deno.env.get("SUPABASE_URL")!,
+  Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
+);
+
+// Enable logger
+app.use('*', logger(console.log));
+
+// Enable CORS for all routes and methods
+app.use(
+  "/*",
+  cors({
+    origin: "*",
+    allowHeaders: ["Content-Type", "Authorization"],
+    allowMethods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    exposeHeaders: ["Content-Length"],
+    maxAge: 600,
+  }),
+);
+
+// Health check endpoint
+app.get("/make-server-cb58affd/health", (c) => {
+  return c.json({ status: "ok" });
+});
+
+// Debug endpoint to check auth accounts
+app.get("/make-server-cb58affd/debug/auth-check", async (c) => {
+  try {
+    const supabase = getSupabaseClient();
+    
+    // Try to list users (will work with service role key)
+    const { data, error } = await supabase.auth.admin.listUsers();
+    
+    if (error) {
+      return c.json({ error: error.message, users: [] });
+    }
+    
+    const userEmails = data.users.map(u => u.email);
+    
+    return c.json({ 
+      totalUsers: data.users.length,
+      userEmails,
+      message: "Auth accounts in Supabase"
+    });
+  } catch (error) {
+    console.error("Debug auth check error:", error);
+    return c.json({ error: "Failed to check auth", details: String(error) }, 500);
+  }
+});
+
+// Fix auth accounts - deletes all and recreates from KV store
+app.post("/make-server-cb58affd/debug/fix-auth", async (c) => {
+  try {
+    const supabase = getSupabaseClient();
+    
+    console.log("[FIX-AUTH] Starting auth account fix...");
+    
+    // Step 1: Get all existing auth users
+    const { data: existingUsers } = await supabase.auth.admin.listUsers();
+    console.log(`[FIX-AUTH] Found ${existingUsers?.users.length || 0} existing auth accounts`);
+    
+    // Step 2: Delete all existing auth accounts
+    let deletedCount = 0;
+    if (existingUsers?.users) {
+      for (const user of existingUsers.users) {
+        try {
+          await supabase.auth.admin.deleteUser(user.id);
+          deletedCount++;
+          console.log(`[FIX-AUTH] Deleted auth for ${user.email}`);
+        } catch (err) {
+          console.error(`[FIX-AUTH] Failed to delete ${user.email}:`, err);
+        }
+      }
+    }
+    console.log(`[FIX-AUTH] Deleted ${deletedCount} auth accounts`);
+    
+    // Step 2.5: Wait a moment for deletions to propagate
+    await new Promise(resolve => setTimeout(resolve, 1000));
+    
+    // Step 3: Get all users from KV store (both freelancers and regular users)
+    const allUsers = await kv.getByPrefix("user:");
+    console.log(`[FIX-AUTH] Found ${allUsers.length} users in KV store`);
+    
+    // Step 4: Create auth accounts for all users
+    let createdCount = 0;
+    let skippedCount = 0;
+    const errors: string[] = [];
+    const successes: string[] = [];
+    
+    for (const user of allUsers) {
+      try {
+        const { data, error } = await supabase.auth.admin.createUser({
+          email: user.email,
+          password: 'password123',
+          email_confirm: true,
+          user_metadata: { 
+            name: user.name, 
+            userType: user.userType 
+          }
+        });
+        
+        if (error) {
+          // If account already exists, skip it instead of treating as error
+          if (error.message.includes('already been registered')) {
+            skippedCount++;
+            successes.push(`${user.email} (already exists)`);
+            console.log(`[FIX-AUTH] ⚠️ Auth already exists for ${user.email}, skipping...`);
+          } else if (error.message.includes('Database error')) {
+            // Supabase auth database error - these will be auto-created on first login
+            skippedCount++;
+            successes.push(`${user.email} (will auto-create on login)`);
+            console.log(`[FIX-AUTH] ⚠️ Supabase Auth DB error for ${user.email}, will auto-create on login`);
+          } else {
+            errors.push(`${user.email}: ${error.message}`);
+            console.error(`[FIX-AUTH] ❌ Failed to create auth for ${user.email}:`, error.message);
+          }
+        } else {
+          createdCount++;
+          successes.push(user.email);
+          console.log(`[FIX-AUTH] ✅ Created auth for ${user.email} (${user.userType})`);
+        }
+      } catch (err) {
+        errors.push(`${user.email}: ${String(err)}`);
+        console.error(`[FIX-AUTH] Exception for ${user.email}:`, err);
+      }
+    }
+    
+    console.log(`[FIX-AUTH] ========== FIX COMPLETE ==========`);
+    console.log(`[FIX-AUTH] Deleted: ${deletedCount}`);
+    console.log(`[FIX-AUTH] Created: ${createdCount}`);
+    console.log(`[FIX-AUTH] Skipped (already exist): ${skippedCount}`);
+    console.log(`[FIX-AUTH] Errors: ${errors.length}`);
+    console.log(`[FIX-AUTH] ===================================`);
+    
+    return c.json({
+      success: true,
+      deleted: deletedCount,
+      created: createdCount,
+      skipped: skippedCount,
+      successes,
+      errors,
+      message: `Fixed auth accounts: deleted ${deletedCount}, created ${createdCount}, skipped ${skippedCount} existing`
+    });
+  } catch (error) {
+    console.error("[FIX-AUTH] Fix auth error:", error);
+    return c.json({ error: "Failed to fix auth", details: String(error) }, 500);
+  }
+});
+
+// Seed database with initial freelancer data
+app.post("/make-server-cb58affd/seed", async (c) => {
+  try {
+    const result = await seedFreelancers();
+    return c.json(result);
+  } catch (error) {
+    console.error("Seed error:", error);
+    return c.json({ error: "Failed to seed database", details: String(error) }, 500);
+  }
+});
+
+// ============= AUTH ROUTES =============
+
+// Sign up
+app.post("/make-server-cb58affd/auth/signup", async (c) => {
+  try {
+    const { email, password, name, userType } = await c.req.json();
+
+    if (!email || !password || !name || !userType) {
+      return c.json({ error: "Missing required fields" }, 400);
+    }
+
+    const supabase = getSupabaseClient();
+    
+    // Check if user already exists in KV store
+    const existingUser = await kv.get(`user:${email}`);
+    if (existingUser) {
+      return c.json({ error: "An account with this email already exists." }, 400);
+    }
+    
+    // Create user with Supabase Auth
+    const { data, error } = await supabase.auth.admin.createUser({
+      email,
+      password,
+      email_confirm: true, // Auto-confirm since email server not configured
+      user_metadata: { name, userType }
+    });
+
+    if (error) {
+      console.error("Signup error:", error);
+      
+      // Handle specific error cases
+      if (error.message.includes('already been registered')) {
+        return c.json({ error: "An account with this email already exists." }, 400);
+      }
+      
+      return c.json({ error: error.message || "Failed to create account" }, 400);
+    }
+
+    // Store user details in KV store
+    await kv.set(`user:${email}`, {
+      email,
+      name,
+      userType,
+      createdAt: new Date().toISOString()
+    });
+
+    return c.json({ 
+      success: true, 
+      user: { email, name, userType }
+    });
+  } catch (error) {
+    console.error("Signup error:", error);
+    return c.json({ error: "Failed to create account. Please try again." }, 500);
+  }
+});
+
+// Sign in
+app.post("/make-server-cb58affd/auth/signin", async (c) => {
+  try {
+    const { email, password, userType } = await c.req.json();
+
+    if (!email || !password) {
+      return c.json({ error: "Missing email or password" }, 400);
+    }
+
+    console.log(`[SIGNIN] Attempting login for: ${email} as ${userType || 'any'}`);
+    
+    // Check user type BEFORE attempting authentication
+    const kvUser = await kv.get(`user:${email}`);
+    
+    // Also check if this is a freelancer account
+    const freelancerProfile = await kv.get(`freelancer:${email}`);
+    
+    // Determine if user exists in any form
+    const userExists = kvUser || freelancerProfile;
+    
+    console.log(`[SIGNIN] User lookup: kvUser=${!!kvUser}, freelancer=${!!freelancerProfile}, userExists=${!!userExists}`);
+    
+    if (kvUser && userType && kvUser.userType !== userType) {
+      console.log(`[SIGNIN] User type mismatch: ${email} is a ${kvUser.userType}, trying to login as ${userType}`);
+      return c.json({ 
+        error: `This account is registered as a ${kvUser.userType}. Please select "${kvUser.userType === 'freelancer' ? 'IT Freelancer' : 'Client'}" to log in.`,
+        actualUserType: kvUser.userType
+      }, 400);
+    }
+    
+    // Create a client with ANON KEY for authentication (not service role)
+    const supabaseAuth = createClient(
+      Deno.env.get("SUPABASE_URL")!,
+      Deno.env.get("SUPABASE_ANON_KEY")!,
+    );
+    
+    const { data, error } = await supabaseAuth.auth.signInWithPassword({
+      email,
+      password,
+    });
+
+    if (error) {
+      console.error(`[SIGNIN ERROR] Failed login for ${email}:`, error.message);
+      console.log(`[SIGNIN] userExists check: ${userExists ? 'YES' : 'NO'}`);
+      
+      // Check if user exists in KV store (either as user or freelancer)
+      if (userExists) {
+        console.log(`[SIGNIN] User ${email} exists in database but auth failed.`);
+        console.log(`[SIGNIN] This means the Supabase auth account is missing or password is wrong.`);
+        
+        // If it's "Invalid login credentials", it's likely the auth account is missing
+        // Let's try to auto-create it!
+        if (error.message.includes('Invalid login credentials') || error.message.includes('Invalid')) {
+          console.log(`[SIGNIN] 🔧 Auto-creating missing auth account for ${email}...`);
+          
+          try {
+            const supabase = getSupabaseClient();
+            const { data: newAuthData, error: createError } = await supabase.auth.admin.createUser({
+              email: email,
+              password: 'password123',
+              email_confirm: true,
+              user_metadata: { 
+                name: userExists.name, 
+                userType: userExists.userType 
+              }
+            });
+            
+            if (createError) {
+              console.error(`[SIGNIN] ❌ Failed to auto-create auth for ${email}:`, createError.message);
+              return c.json({ 
+                error: "Auth account missing. Please click the 'Fix Auth Accounts' button in the Auth Debug Panel (bottom-left corner).",
+                hint: `Your profile exists but authentication could not be auto-created. Password should be: password123`,
+                showFixButton: true
+              }, 401);
+            }
+            
+            console.log(`[SIGNIN] ✅ Auto-created auth account for ${email}. Retrying login...`);
+            
+            // Wait a moment for the account to be ready
+            await new Promise(resolve => setTimeout(resolve, 500));
+            
+            // Now retry the login WITH THE DEFAULT PASSWORD (password123)
+            // since we just created the auth account with that password
+            const { data: retryData, error: retryError } = await supabaseAuth.auth.signInWithPassword({
+              email,
+              password: 'password123', // Use the default password we just set
+            });
+            
+            if (retryError) {
+              console.error(`[SIGNIN] ❌ Retry login failed for ${email}:`, retryError.message);
+              return c.json({ 
+                error: "Auth account was just created. Please try logging in again in a moment.",
+                hint: `Wait 2-3 seconds and retry with password: password123`
+              }, 401);
+            }
+            
+            console.log(`[SIGNIN] ✅ Retry login successful for ${email}!`);
+            
+            // Return successful login
+            const userData = kvUser || await kv.get(`user:${email}`);
+            return c.json({ 
+              success: true,
+              accessToken: retryData.session.access_token,
+              user: userData || { email, name: email.split('@')[0], userType: 'client' }
+            });
+          } catch (autoCreateError) {
+            console.error(`[SIGNIN] Exception during auto-create:`, autoCreateError);
+            return c.json({ 
+              error: "Auth account missing. Please click the 'Fix Auth Accounts' button in the Auth Debug Panel (bottom-left corner).",
+              hint: `Your profile exists but authentication is not set up. Password should be: password123`,
+              showFixButton: true
+            }, 401);
+          }
+        }
+        
+        return c.json({ 
+          error: "Authentication failed. Please try the Auth Debug Panel to fix your account.",
+          hint: "The user profile exists but authentication may need to be reset."
+        }, 401);
+      }
+      
+      // Try to find similar emails to suggest
+      const allUsers = await kv.getByPrefix("user:");
+      const suggestions: string[] = [];
+      
+      // Check for common typos
+      const emailLower = email.toLowerCase();
+      for (const user of allUsers) {
+        const userEmail = user.email.toLowerCase();
+        
+        // Check if it's a close match (same name part, different domain)
+        const inputName = emailLower.split('@')[0];
+        const dbName = userEmail.split('@')[0];
+        
+        if (inputName.replace(/[._-]/g, '') === dbName.replace(/[._-]/g, '')) {
+          suggestions.push(user.email);
+        }
+      }
+      
+      if (suggestions.length > 0) {
+        console.log(`[SIGNIN] Found similar emails:`, suggestions);
+        return c.json({ 
+          error: "Invalid email or password",
+          hint: `Did you mean: ${suggestions[0]}?`,
+          suggestions: suggestions.slice(0, 3)
+        }, 401);
+      }
+      
+      // Check if database has ANY users at all
+      if (allUsers.length === 0) {
+        console.log(`[SIGNIN] ⚠️ Database is empty! No users found.`);
+        return c.json({ 
+          error: "Database not initialized. Please wait for the database to seed automatically.",
+          hint: "The DatabaseInit component should automatically seed the database. Check the loading screen.",
+          needsSeed: true
+        }, 401);
+      }
+      
+      return c.json({ error: "Invalid email or password" }, 401);
+    }
+
+    console.log(`[SIGNIN] Successful login for: ${email}`);
+
+    // Get user details from KV store
+    const userData = kvUser || await kv.get(`user:${email}`);
+
+    return c.json({ 
+      success: true,
+      accessToken: data.session.access_token,
+      user: userData || { email, name: email.split('@')[0], userType: 'client' }
+    });
+  } catch (error) {
+    console.error("[SIGNIN] Sign in error:", error);
+    return c.json({ error: "Failed to sign in" }, 500);
+  }
+});
+
+// Change password
+app.post("/make-server-cb58affd/auth/change-password", async (c) => {
+  try {
+    const accessToken = c.req.header('Authorization')?.split(' ')[1];
+    const { newPassword } = await c.req.json();
+
+    if (!accessToken) {
+      return c.json({ error: "Unauthorized" }, 401);
+    }
+
+    if (!newPassword || newPassword.length < 8) {
+      return c.json({ error: "Password must be at least 8 characters" }, 400);
+    }
+
+    const supabase = getSupabaseClient();
+    
+    // Verify user
+    const { data: { user }, error: authError } = await supabase.auth.getUser(accessToken);
+    if (authError || !user) {
+      return c.json({ error: "Unauthorized" }, 401);
+    }
+
+    // Update password
+    const { error } = await supabase.auth.admin.updateUserById(user.id, {
+      password: newPassword
+    });
+
+    if (error) {
+      console.error("Password change error:", error);
+      return c.json({ error: error.message }, 400);
+    }
+
+    return c.json({ success: true });
+  } catch (error) {
+    console.error("Password change error:", error);
+    return c.json({ error: "Failed to change password" }, 500);
+  }
+});
+
+// ============= FREELANCER ROUTES =============
+
+// Get all freelancers
+app.get("/make-server-cb58affd/freelancers", async (c) => {
+  try {
+    const freelancers = await kv.getByPrefix("freelancer:");
+    return c.json({ freelancers });
+  } catch (error) {
+    console.error("Get freelancers error:", error);
+    return c.json({ error: "Failed to get freelancers" }, 500);
+  }
+});
+
+// Create freelancer professional account
+app.post("/make-server-cb58affd/freelancers", async (c) => {
+  try {
+    const freelancerData = await c.req.json();
+    
+    if (!freelancerData.email) {
+      return c.json({ error: "Email is required" }, 400);
+    }
+
+    // Check if freelancer already exists
+    const existing = await kv.get(`freelancer:${freelancerData.email}`);
+    if (existing) {
+      return c.json({ error: "Freelancer account already exists" }, 400);
+    }
+
+    const newFreelancer = {
+      ...freelancerData,
+      createdAt: new Date().toISOString(),
+      rating: freelancerData.rating || 0,
+      reviewCount: freelancerData.reviewCount || 0,
+    };
+
+    await kv.set(`freelancer:${freelancerData.email}`, newFreelancer);
+
+    return c.json({ success: true, freelancer: newFreelancer });
+  } catch (error) {
+    console.error("Create freelancer error:", error);
+    return c.json({ error: "Failed to create freelancer account" }, 500);
+  }
+});
+
+// Get freelancer by email
+app.get("/make-server-cb58affd/freelancers/:email", async (c) => {
+  try {
+    const email = c.req.param("email");
+    const freelancer = await kv.get(`freelancer:${email}`);
+    
+    if (!freelancer) {
+      return c.json({ error: "Freelancer not found" }, 404);
+    }
+
+    return c.json({ freelancer });
+  } catch (error) {
+    console.error("Get freelancer error:", error);
+    return c.json({ error: "Failed to get freelancer" }, 500);
+  }
+});
+
+// Update freelancer
+app.put("/make-server-cb58affd/freelancers/:email", async (c) => {
+  try {
+    const email = c.req.param("email");
+    const updates = await c.req.json();
+
+    const freelancer = await kv.get(`freelancer:${email}`);
+    if (!freelancer) {
+      return c.json({ error: "Freelancer not found" }, 404);
+    }
+
+    const updated = { ...freelancer, ...updates };
+    await kv.set(`freelancer:${email}`, updated);
+
+    return c.json({ freelancer: updated });
+  } catch (error) {
+    console.error("Update freelancer error:", error);
+    return c.json({ error: "Failed to update freelancer" }, 500);
+  }
+});
+
+// ============= BOOKING ROUTES =============
+
+// Create booking
+app.post("/make-server-cb58affd/bookings", async (c) => {
+  try {
+    const booking = await c.req.json();
+    
+    // Use single timestamp for both key and id to prevent mismatch
+    const timestamp = Date.now();
+    const bookingId = `booking:${timestamp}`;
+    const bookingData = {
+      ...booking,
+      id: timestamp,
+      createdAt: new Date().toISOString()
+    };
+
+    await kv.set(bookingId, bookingData);
+    
+    console.log(`[BOOKING] Created booking ${timestamp} for ${booking.freelancerEmail}`);
+
+    return c.json({ success: true, booking: bookingData });
+  } catch (error) {
+    console.error("Create booking error:", error);
+    return c.json({ error: "Failed to create booking" }, 500);
+  }
+});
+
+// Get all bookings
+app.get("/make-server-cb58affd/bookings", async (c) => {
+  try {
+    const bookings = await kv.getByPrefix("booking:");
+    return c.json({ bookings });
+  } catch (error) {
+    console.error("Get bookings error:", error);
+    return c.json({ error: "Failed to get bookings" }, 500);
+  }
+});
+
+// Get bookings by client email
+app.get("/make-server-cb58affd/bookings/client/:email", async (c) => {
+  try {
+    const email = c.req.param("email");
+    const allBookings = await kv.getByPrefix("booking:");
+    const clientBookings = allBookings.filter((b: any) => b.contactEmail === email);
+    
+    return c.json({ bookings: clientBookings });
+  } catch (error) {
+    console.error("Get client bookings error:", error);
+    return c.json({ error: "Failed to get bookings" }, 500);
+  }
+});
+
+// Get bookings by freelancer email
+app.get("/make-server-cb58affd/bookings/freelancer/:email", async (c) => {
+  try {
+    const email = c.req.param("email");
+    const allBookings = await kv.getByPrefix("booking:");
+    const freelancerBookings = allBookings.filter((b: any) => b.freelancerEmail === email);
+    
+    return c.json({ bookings: freelancerBookings });
+  } catch (error) {
+    console.error("Get freelancer bookings error:", error);
+    return c.json({ error: "Failed to get bookings" }, 500);
+  }
+});
+
+// Update booking status
+app.put("/make-server-cb58affd/bookings/:id/status", async (c) => {
+  try {
+    const id = c.req.param("id");
+    const { status } = await c.req.json();
+
+    const allBookings = await kv.getByPrefix("booking:");
+    const booking = allBookings.find((b: any) => b.id === parseInt(id));
+
+    if (!booking) {
+      return c.json({ error: "Booking not found" }, 404);
+    }
+
+    const updated = { ...booking, status };
+    await kv.set(`booking:${id}`, updated);
+
+    return c.json({ success: true, booking: updated });
+  } catch (error) {
+    console.error("Update booking status error:", error);
+    return c.json({ error: "Failed to update booking status" }, 500);
+  }
+});
+
+// Update booking payment
+app.put("/make-server-cb58affd/bookings/:id/payment", async (c) => {
+  try {
+    const id = c.req.param("id");
+    const updates = await c.req.json();
+
+    const allBookings = await kv.getByPrefix("booking:");
+    const booking = allBookings.find((b: any) => b.id === parseInt(id));
+
+    if (!booking) {
+      return c.json({ error: "Booking not found" }, 404);
+    }
+
+    const updated = { ...booking, ...updates };
+    await kv.set(`booking:${id}`, updated);
+
+    return c.json({ success: true, booking: updated });
+  } catch (error) {
+    console.error("Update booking payment error:", error);
+    return c.json({ error: "Failed to update booking payment" }, 500);
+  }
+});
+
+// ============= TRANSACTION ROUTES =============
+
+// Create transaction
+app.post("/make-server-cb58affd/transactions", async (c) => {
+  try {
+    const transaction = await c.req.json();
+    
+    // Use single timestamp for both key and id to prevent mismatch
+    const timestamp = Date.now();
+    const transactionId = `transaction:${timestamp}`;
+    const transactionData = {
+      ...transaction,
+      id: timestamp,
+      createdAt: new Date().toISOString()
+    };
+
+    await kv.set(transactionId, transactionData);
+    
+    console.log(`[TRANSACTION] Created transaction ${timestamp} for ${transaction.freelancerEmail}`);
+
+    return c.json({ success: true, transaction: transactionData });
+  } catch (error) {
+    console.error("Create transaction error:", error);
+    return c.json({ error: "Failed to create transaction" }, 500);
+  }
+});
+
+// Get transactions by freelancer email
+app.get("/make-server-cb58affd/transactions/freelancer/:email", async (c) => {
+  try {
+    const email = c.req.param("email");
+    const allTransactions = await kv.getByPrefix("transaction:");
+    const freelancerTransactions = allTransactions.filter((t: any) => t.freelancerEmail === email);
+    
+    return c.json({ transactions: freelancerTransactions });
+  } catch (error) {
+    console.error("Get freelancer transactions error:", error);
+    return c.json({ error: "Failed to get transactions" }, 500);
+  }
+});
+
+// ============= CHAT ROUTES =============
+
+// Send message
+app.post("/make-server-cb58affd/chat/messages", async (c) => {
+  try {
+    const message = await c.req.json();
+    
+    // Use single timestamp for both key and id to prevent mismatch
+    const timestamp = Date.now();
+    const messageId = `message:${timestamp}`;
+    const messageData = {
+      ...message,
+      id: timestamp,
+      timestamp: new Date().toISOString()
+    };
+
+    await kv.set(messageId, messageData);
+    
+    console.log(`[MESSAGE] Created message ${timestamp} for booking ${message.bookingId}`);
+
+    return c.json({ success: true, message: messageData });
+  } catch (error) {
+    console.error("Send message error:", error);
+    return c.json({ error: "Failed to send message" }, 500);
+  }
+});
+
+// Get messages by booking ID
+app.get("/make-server-cb58affd/chat/messages/booking/:bookingId", async (c) => {
+  try {
+    const bookingId = c.req.param("bookingId");
+    const allMessages = await kv.getByPrefix("message:");
+    const bookingMessages = allMessages.filter((m: any) => m.bookingId === parseInt(bookingId));
+    
+    return c.json({ messages: bookingMessages });
+  } catch (error) {
+    console.error("Get messages error:", error);
+    return c.json({ error: "Failed to get messages" }, 500);
+  }
+});
+
+// Send inquiry message
+app.post("/make-server-cb58affd/chat/inquiry", async (c) => {
+  try {
+    const message = await c.req.json();
+    
+    const inquiryKey = `inquiry:${message.senderEmail}:${message.freelancerEmail}`;
+    
+    // Get existing messages
+    const existing = await kv.get(inquiryKey) || [];
+    
+    const messageData = {
+      ...message,
+      id: Date.now(),
+      timestamp: new Date().toISOString()
+    };
+
+    // Append new message
+    await kv.set(inquiryKey, [...existing, messageData]);
+
+    return c.json({ success: true, message: messageData });
+  } catch (error) {
+    console.error("Send inquiry message error:", error);
+    return c.json({ error: "Failed to send inquiry message" }, 500);
+  }
+});
+
+// Get inquiry messages
+app.get("/make-server-cb58affd/chat/inquiry/:clientEmail/:freelancerEmail", async (c) => {
+  try {
+    const clientEmail = c.req.param("clientEmail");
+    const freelancerEmail = c.req.param("freelancerEmail");
+    
+    const inquiryKey = `inquiry:${clientEmail}:${freelancerEmail}`;
+    const messages = await kv.get(inquiryKey) || [];
+    
+    return c.json({ messages });
+  } catch (error) {
+    console.error("Get inquiry messages error:", error);
+    return c.json({ error: "Failed to get inquiry messages" }, 500);
+  }
+});
+
+// ============= REVIEW ROUTES =============
+
+// Add review
+app.post("/make-server-cb58affd/reviews", async (c) => {
+  try {
+    const review = await c.req.json();
+    
+    // Use single timestamp for both key and id to prevent mismatch
+    const timestamp = Date.now();
+    const reviewId = `review:${timestamp}`;
+    const reviewData = {
+      ...review,
+      id: timestamp,
+      createdAt: new Date().toISOString()
+    };
+
+    await kv.set(reviewId, reviewData);
+    
+    console.log(`[REVIEW] Created review ${timestamp} for ${review.freelancerEmail}`);
+
+    // Update freelancer rating
+    const allReviews = await kv.getByPrefix("review:");
+    const freelancerReviews = allReviews.filter((r: any) => r.freelancerEmail === review.freelancerEmail);
+    
+    const avgRating = freelancerReviews.reduce((sum: number, r: any) => sum + r.rating, 0) / freelancerReviews.length;
+    
+    const freelancer = await kv.get(`freelancer:${review.freelancerEmail}`);
+    if (freelancer) {
+      await kv.set(`freelancer:${review.freelancerEmail}`, {
+        ...freelancer,
+        rating: avgRating,
+        reviewCount: freelancerReviews.length
+      });
+      console.log(`[REVIEW] Updated ${review.freelancerEmail} rating to ${avgRating.toFixed(1)} (${freelancerReviews.length} reviews)`);
+    }
+
+    return c.json({ success: true, review: reviewData });
+  } catch (error) {
+    console.error("Add review error:", error);
+    return c.json({ error: "Failed to add review" }, 500);
+  }
+});
+
+// Get reviews by freelancer email
+app.get("/make-server-cb58affd/reviews/freelancer/:email", async (c) => {
+  try {
+    const email = c.req.param("email");
+    const allReviews = await kv.getByPrefix("review:");
+    const freelancerReviews = allReviews.filter((r: any) => r.freelancerEmail === email);
+    
+    return c.json({ reviews: freelancerReviews });
+  } catch (error) {
+    console.error("Get reviews error:", error);
+    return c.json({ error: "Failed to get reviews" }, 500);
+  }
+});
+
+// Debug: Check all users in KV store
+app.get("/make-server-cb58affd/debug/users", async (c) => {
+  try {
+    const allUsers = await kv.getByPrefix("user:");
+    const allFreelancers = await kv.getByPrefix("freelancer:");
+    
+    return c.json({
+      users: allUsers.map((u: any) => ({ email: u.email, name: u.name, userType: u.userType })),
+      freelancers: allFreelancers.map((f: any) => ({ email: f.email, name: f.name, category: f.category })),
+      totalUsers: allUsers.length,
+      totalFreelancers: allFreelancers.length
+    });
+  } catch (error) {
+    console.error("[DEBUG] Users check error:", error);
+    return c.json({ error: String(error) }, 500);
+  }
+});
+
+// Debug: Database statistics
+app.get("/make-server-cb58affd/debug/stats", async (c) => {
+  try {
+    const [users, freelancers, bookings, transactions, messages, reviews] = await Promise.all([
+      kv.getByPrefix("user:"),
+      kv.getByPrefix("freelancer:"),
+      kv.getByPrefix("booking:"),
+      kv.getByPrefix("transaction:"),
+      kv.getByPrefix("message:"),
+      kv.getByPrefix("review:")
+    ]);
+
+    // Get auth accounts
+    const supabase = getSupabaseClient();
+    const { data: authData } = await supabase.auth.admin.listUsers();
+    const authCount = authData?.users.length || 0;
+
+    return c.json({
+      database: {
+        users: users.length,
+        freelancers: freelancers.length,
+        bookings: bookings.length,
+        transactions: transactions.length,
+        messages: messages.length,
+        reviews: reviews.length,
+        authAccounts: authCount
+      },
+      health: {
+        usersWithAuth: users.filter((u: any) => 
+          authData?.users.some(au => au.email === u.email)
+        ).length,
+        usersWithoutAuth: users.filter((u: any) => 
+          !authData?.users.some(au => au.email === u.email)
+        ).length
+      },
+      timestamp: new Date().toISOString()
+    });
+  } catch (error) {
+    console.error("[DEBUG] Stats error:", error);
+    return c.json({ error: String(error) }, 500);
+  }
+});
+
+Deno.serve(app.fetch);
